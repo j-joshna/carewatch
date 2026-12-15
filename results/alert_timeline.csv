@@ -1,0 +1,5 @@
+time,level,kind,message,recipients
+2016-05-10 13:00:00,checkin,inactivity,Are you okay? (no steps for 2 h when usually active),person
+2016-05-10 13:30:00,caregiver,inactivity,No response to check-in. Please check on them.,caregiver
+2016-05-10 15:20:00,info,fall,Possible fall (model confidence 99%). Waiting 60 s for 'I'm okay'.,
+2016-05-10 15:21:00,urgent,fall,Fall detected and no response. Contact them or send help now.,"caregiver, family"

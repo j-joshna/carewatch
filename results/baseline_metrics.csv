@@ -1,0 +1,3 @@
+baseline,days_scored,users,false_alert_rate_normal_days,anomaly_detection_rate,median_delay_hours,detection_rate_on_quiet_days,median_delay_on_quiet_days
+personal,1380,33,0.1934782608695652,0.9804347826086957,2.0,0.977538185085355,2.0
+population,1380,33,0.2891304347826087,1.0,2.0,1.0,2.0
