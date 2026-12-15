@@ -1,129 +1,147 @@
-# CareWatch: Remote Health Monitoring for Aging Parents
+# CareWatch: Fall and Inactivity Detection with Tiered Alerts
 
-Detecting falls and unusual inactivity from wearable sensor data, and alerting caregivers and family members in a way they will actually trust.
+Code and evaluation scripts for detecting falls and unusual inactivity from wearable data, and for routing alerts to the person, a caregiver and family.
 
-## Motivation
+> **Note:** This is experimental research code built on public datasets. It is intended for reproducibility and benchmarking, not for clinical or real-world deployment.
 
-Many adult children live and work far from their aging parents. The next generation of older adults (people turning 60–65 now) are comfortable with smartphones and wearables, which makes remote monitoring that respects their independence realistic.
+---
 
-Existing devices already detect falls or count steps. Three problems remain open:
+### Motivation
 
-- **"Normal" is personal.** 2,000 steps by noon may be fine for one person and a warning sign for another. Fixed thresholds miss that.
-- **False alarms erode trust.** If families get too many alerts, they stop responding.
-- **Distance changes who responds.** A family member in another city can't run over, so escalation has to go through the person and a local caregiver first.
+Fall detectors and step trackers usually rely on fixed thresholds. Two problems with that:
 
-This project explores those three problems with public datasets.
+- What counts as low activity differs between people, so one threshold produces false alerts for some and misses for others.
+- Frequent false alerts lead caregivers to ignore them.
 
-## What it does
+This repo tests two things: (1) whether a feature-based classifier beats a single acceleration threshold for fall detection, and (2) whether comparing a person to their own recent days reduces false inactivity alerts compared to a population baseline.
 
-| Component | Question it answers | Data |
-|---|---|---|
-| Fall detection | Did a fall just happen? | SisFall (waist-worn accelerometer and gyroscope, 38 participants incl. older adults) |
-| Personal baseline | Is today unusual *for this person*? | Fitbit Fitness Tracker Data (Kaggle), hourly steps |
-| Alert engine | Who should be told, when, and how urgently? | Replays a real day through the pipeline |
+---
 
-## Repository structure
+### Pipeline Overview
 
-```
-carewatch/
-├── data/                 # datasets go here (not committed), see data/README.md
-├── models/               # trained model (not committed)
-├── results/              # metrics tables and figures
-├── src/
-│   ├── config.py         # paths and constants
-│   ├── data_sisfall.py   # reads SisFall files, converts to g and deg/s, 200 -> 50 Hz
-│   ├── features.py       # 3 s sliding windows and 12 signal features
-│   ├── train_fall.py     # trains and evaluates the fall detector
-│   ├── data_fitbit.py    # reads hourly steps
-│   ├── baseline.py       # personal baseline, anomaly scoring and evaluation
-│   ├── alerts.py         # alert levels, escalation, cooldowns, Telegram option
-│   ├── simulate.py       # replays one day through the full pipeline
-│   └── synthetic.py      # small fake data in the same formats, for tests only
-├── tests/                # automated checks (pytest)
-├── requirements.txt
-└── README.md
+```text
+[SisFall raw .txt, 200 Hz]              [Fitbit hourlySteps_merged.csv]
+        │                                         │
+        ▼                                         ▼
+[Unit conversion + 50 Hz downsample]    [Hourly matrix per user]
+        │                                         │   ──► Drops days with missing hours or <500 steps
+        ▼                                         ▼
+[3 s windows, 1 s step, 12 features]    [Cumulative steps vs last 14 days (median/MAD)]
+        │                                         │   ──► + rule: ≥2 h without steps in usually active hours
+        ▼                                         ▼
+[Random Forest, 300 trees]              [Level: ok / check-in / caregiver]
+        │                                         │
+        └──────────────────┬──────────────────────┘
+                           ▼
+                    [Alert engine]  ──► 60 s cancel window for falls, 30 min check-in timeout,
+                                        one caregiver alert per inactive period
 ```
 
-## Quick start
+---
+
+### Datasets & Preprocessing
+
+**SisFall** (Sucerquia et al., 2017): waist-worn accelerometer and gyroscope, 23 young and 15 older participants.
+* Kaggle copy used: 4,700 files. 5 duplicate trial files removed, 4,500 trials loaded.
+* Only the ADXL345 accelerometer and ITG3200 gyroscope columns are used.
+* Labels: all windows from daily-activity trials are negatives. From fall trials, only windows containing the impact (peak acceleration) are kept as positives. This gives 51,931 windows, 5,393 of them falls.
+* Splits: 5-fold `GroupKFold` by participant. No participant appears in both train and test (checked with an assert in `train_fall.py`).
+
+**Fitbit Fitness Tracker Data** (Furberg et al., 2016; Kaggle upload by Möbius): 46,008 hourly step rows from 35 users across both export periods. Duplicate hours are dropped.
+* A day is used only if all 24 hours are present and it has at least 500 steps (to drop non-wear days).
+* Users need at least 7 valid past days before scoring, so 33 users and 1,380 days are scored.
+* Inactivity is simulated by zeroing all steps from a random hour between 10:00 and 15:00 on real days.
+
+Raw data is not hosted in this repo. See `data/README.md`.
+
+---
+
+### Main Results
+
+**Fall detection** (5-fold cross-validation by participant, 4,500 trials)
+
+| Method | Falls detected (trial level) | Activity trials with a false alarm | False alarms / hour | Young | Older |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Threshold (4.30 g, tuned per fold) | 0.675 | 0.071 | 18.0 | 24.3 | 6.0 |
+| Random Forest (12 features) | 0.989 | 0.041 | 9.6 | 12.1 | 4.8 |
+
+Window level, Random Forest: recall 0.966, precision 0.970, F1 0.968 (threshold: 0.675 / 0.665 / 0.670).
+
+**Inactivity detection** (33 users, 1,380 days)
+
+| Baseline | Normal days with an alert | Inactivity detected | Median delay |
+| :--- | :---: | :---: | :---: |
+| Population (other users' days) | 0.289 | 1.000 | 2 h |
+| Personal (own last 14 days) | 0.193 | 0.978 | 2 h |
+
+Detection is counted only on days with no false alert, so alerts that would have fired anyway are not credited.
+
+#### Observed Failure Modes (What Didn't Work)
+* **False alarm rate per hour is high (9.6).** SisFall activity recordings are short and dense with jogging, jumping and stumbling, so this likely overstates everyday rates, but it has not been tested on continuous real-life data.
+* **Older-adult falls can't really be evaluated.** Only one older participant (SE06) performed falls, so fall detection on older adults rests on one person. Their lower false-alarm rate is also partly because they skipped the most intense activities.
+* **19.3% of normal days still trigger an alert** with the personal baseline. Part of this is likely tracker non-wear (charging, showering), which looks the same as no movement in hourly step data.
+* **Personalization did not improve detection.** Both baselines catch nearly all simulated inactivity at a 2 h median delay. The gain is only in fewer false alerts.
+* **Thresholds are untuned.** The z-score cutoffs (−2.5 / −3.5) and the 2 h / 3 h inactivity rules are initial values.
+
+---
+
+### Demo
 
 ```bash
+python -m src.simulate --sisfall-dir <sisfall> --fitbit-dir <fitbit> --fall-at 15:20 --inactive-from 11
+```
+
+```text
+[13:00] CHECKIN   -> person: Are you okay? (no steps for 2 h when usually active)
+[13:30] CAREGIVER -> caregiver: No response to check-in. Please check on them.
+[15:20] INFO      -> log only: Possible fall (model confidence 99%). Waiting 60 s for 'I'm okay'.
+[15:21] URGENT    -> caregiver, family: Fall detected and no response. Contact them or send help now.
+```
+
+The demo combines step data and a fall recording from different people. The fall recording was in the final model's training data, so the 99% is illustrative only.
+
+---
+
+### Reproducing the Results
+
+**Environment:** Kaggle notebook, CPU only. Python 3, scikit-learn, pandas, numpy, matplotlib.
+
+```bash
+git clone https://github.com/j-joshna/carewatch.git
+cd carewatch
 pip install -r requirements.txt
-python -m pytest -q                       # checks everything works, no downloads needed
+python -m pytest -q        # runs on small generated files, no downloads needed
 ```
 
-With the datasets in `data/` (see `data/README.md`):
-
+Run training and evaluation:
 ```bash
-python -m src.train_fall                  # fall detector: metrics + figures in results/
-python -m src.baseline                    # personal vs population baseline
-python -m src.simulate --fall-at 15:20 --inactive-from 11
-python -m src.simulate --fall-at 15:20 --responds   # person presses "I'm okay"
+python -m src.train_fall --data-dir <sisfall folder>
+python -m src.baseline --data-dir <fitbit folder>
+```
+Metrics are written to `results/fall_metrics.csv` and `results/baseline_metrics.csv`, with per-day details in `results/baseline_details.csv`. Random seed is fixed at 42.
+
+---
+
+### Repository Structure
+```text
+├── data/                  # Local data directory (gitignored), see data/README.md
+├── results/               # Metrics CSVs and figures
+├── src/
+│   ├── data_sisfall.py    # File parsing, unit conversion, downsampling, deduplication
+│   ├── features.py        # Sliding windows and 12 window features
+│   ├── train_fall.py      # Grouped CV, Random Forest vs threshold, final model
+│   ├── data_fitbit.py     # Hourly steps loading and valid-day filter
+│   ├── baseline.py        # Personal/population baseline and evaluation
+│   ├── alerts.py          # Alert levels, escalation, cooldown, Telegram option
+│   ├── simulate.py        # Replays one day end to end
+│   └── synthetic.py       # Generated files in dataset formats, used by tests only
+├── tests/
+│   └── test_pipeline.py
+└── requirements.txt
 ```
 
-Every script also accepts `--synthetic` to run on generated data. Those numbers only show that the code runs and are not results.
+---
 
-## Method
-
-### 1. Fall detection
-- Signals are converted to physical units, downsampled to 50 Hz, and cut into 3 s windows with a 1 s step.
-- 12 features per window: peak and minimum acceleration (impact and free fall), spread, jerk, rotation speed, body tilt change, and stillness after the impact.
-- Fall trials contribute only the windows that contain the impact. The walking before a fall and lying after it are not falls on their own.
-- **Subject-wise cross-validation** (GroupKFold): nobody in the test set appears in training, so results reflect performance on new people.
-- Random Forest is compared with a single acceleration threshold tuned on the training folds.
-- Reported metrics: falls detected, false alarms per hour of normal activity, separately for young and older participants.
-
-### 2. Personal activity baseline
-- For each person, today's cumulative steps at each hour are compared with the same hour over their last 14 valid days (robust z-score using median and MAD).
-- A second rule catches several hours in a row with zero steps at times the person is usually active.
-- Days with missing hours or under 500 steps (tracker not worn) are excluded from the baseline.
-- **Evaluation:** real days test false alerts. Copies of real days with all activity removed from a random hour (10:00–15:00) test detection and delay. The same method using other people's data (a population baseline) is the comparison.
-
-### 3. Alert engine
-| Level | Trigger | Who is told |
-|---|---|---|
-| Info | Fall suspected, waiting for response | Log only |
-| Check-in | Activity well below personal normal, or 2 h with no steps | The person ("Are you okay?") |
-| Caregiver | No response in 30 min, or 3 h with no steps | Local caregiver |
-| Urgent | Fall detected and not cancelled within 60 s | Caregiver and family member |
-
-- One inactivity episode escalates to the caregiver once, not every hour.
-- Repeated alerts of the same kind are held back for 60 minutes. Urgent alerts never are.
-- Optional Telegram alerts: set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` environment variables.
-
-## Results
-
-_Fill in from `results/fall_metrics.csv` and `results/baseline_metrics.csv` after running on the real datasets._
-
-**Fall detection (subject-wise CV)**
-
-| Detector | Falls detected | False alarms / hour (young) | False alarms / hour (older) |
-|---|---|---|---|
-| Random Forest | | | |
-| Threshold | | | |
-
-**Inactivity detection**
-
-| Baseline | False alert rate (normal days) | Anomalies detected | Median delay (h) |
-|---|---|---|---|
-| Personal | | | |
-| Population | | | |
-
-Figures: `results/confusion_matrix.png`, `results/feature_importance.png`, `results/baseline_example.png`, `results/alert_timeline.png`.
-
-## Limitations
-
-- SisFall falls were performed by volunteers on mats, mostly young adults; real falls in older adults may look different.
-- The Fitbit data covers a small group of adults over about two months, not older adults specifically.
-- Inactivity anomalies are simulated by removing activity from real days; real emergencies may look different.
-- The fall and step data come from different people, so the simulator combines them for demonstration only.
-
-## Future work
-
-- Study with older adults and their remote family members on alert preferences and privacy.
-- Combine more signals (heart rate, sleep, phone use) for a richer picture of "normal".
-- Adapt escalation for families where children live in another city or country.
-
-## References
-
+### References
 - Sucerquia, A., López, J. D., & Vargas-Bonilla, J. F. (2017). SisFall: A Fall and Movement Dataset. *Sensors*, 17(1), 198.
 - Furberg, R., Brinton, J., Keating, M., & Ortiz, A. (2016). Crowd-sourced Fitbit datasets 03.12.2016–05.12.2016. Zenodo.
