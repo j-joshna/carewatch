@@ -131,13 +131,19 @@ def evaluate(df, cfg=BaselineConfig(), seed=config.RANDOM_STATE, results_dir=Non
     res = pd.DataFrame(rows)
     if res.empty:
         raise ValueError("Not enough valid days per user to evaluate (need more than min_history_days).")
+    # A day that already alerts without the injected anomaly would count as a "detection"
+    # for free, so detection is also reported only on days with no false alert.
+    clean = res[~res["false_alert"]]
     summary = res.groupby("baseline").agg(
         days_scored=("false_alert", "size"),
         users=("user_id", "nunique"),
         false_alert_rate_normal_days=("false_alert", "mean"),
         anomaly_detection_rate=("anomaly_detected", "mean"),
         median_delay_hours=("delay_hours", "median"),
-    ).reset_index()
+    )
+    summary["detection_rate_on_quiet_days"] = clean.groupby("baseline")["anomaly_detected"].mean()
+    summary["median_delay_on_quiet_days"] = clean.groupby("baseline")["delay_hours"].median()
+    summary = summary.reset_index()
     if results_dir is not None:
         results_dir = Path(results_dir)
         results_dir.mkdir(parents=True, exist_ok=True)
